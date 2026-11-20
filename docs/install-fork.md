@@ -261,9 +261,10 @@ powershell -ExecutionPolicy Bypass -File .\repair-windows-private-path.ps1
 
 ## Uninstall the Windows private MSI
 
-Use Windows Settings > Apps for normal removal, or run the release artifact script from PowerShell:
+Use Windows Settings > Apps for normal removal, or run the release artifact script from PowerShell. List what it would remove first:
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall-windows-private.ps1 -DryRun
 powershell -ExecutionPolicy Bypass -File .\uninstall-windows-private.ps1
 ```
 
@@ -273,7 +274,9 @@ For non-interactive removal:
 powershell -ExecutionPolicy Bypass -File .\uninstall-windows-private.ps1 -Quiet
 ```
 
-The script removes the OpenCode Private MSI, the per-user install directory, and user config/data. Pass `-KeepConfig` or `-KeepData` when you need to preserve those files.
+The script removes every OpenCode install it finds for the current user, not only this MSI: OpenCode Private v1 and v2, the public OpenCode installers listed under Apps & features, and copies installed with npm, bun, scoop, chocolatey or the install script (`%USERPROFILE%\.opencode`). It also removes their user PATH entries, a user-level `OPENCODE_CONFIG` variable, config and data.
+
+The config holds the gateway URL and API key, so it is copied to `%USERPROFILE%\opencode-config-backup-<timestamp>` before removal. Pass `-KeepConfig` or `-KeepData` to leave config or data in place. Installs for all users and chocolatey packages need an elevated PowerShell; the script lists them instead of failing silently, and exits with code 1 when anything is left behind.
 
 ## Maintainer workflow for this checkout
 

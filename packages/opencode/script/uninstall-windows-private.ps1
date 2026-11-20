@@ -1,78 +1,254 @@
+<#
+.SYNOPSIS
+  Removes every OpenCode install for the current Windows user: OpenCode Private MSIs (v1 and v2),
+  the public OpenCode installers, and copies installed through npm, bun, scoop, chocolatey or the
+  install script, together with their PATH entries.
+
+.PARAMETER Quiet
+  Run the MSI and other uninstallers without UI.
+
+.PARAMETER KeepConfig
+  Leave opencode.json and the config directory in place. Otherwise they are copied to a
+  timestamped backup folder in the user profile before they are removed.
+
+.PARAMETER KeepData
+  Leave sessions, logs and caches in place.
+
+.PARAMETER DryRun
+  Only list what would be removed.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\uninstall-windows-private.ps1 -DryRun
+#>
 param(
   [switch]$Quiet,
   [switch]$KeepConfig,
-  [switch]$KeepData
+  [switch]$KeepData,
+  [switch]$DryRun
 )
 
+# Written for Windows PowerShell 5.1 as well as PowerShell 7: no ternaries, no ?? and no &&.
 $ErrorActionPreference = "Stop"
+$failures = New-Object System.Collections.Generic.List[string]
+$profileRoot = $env:USERPROFILE
 
-function Get-OpenCodePrivateInstall {
-  $roots = @(
-    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
-    "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
-    "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-  )
-
-  Get-ItemProperty -Path $roots -ErrorAction SilentlyContinue |
-    Where-Object {
-      $_.DisplayName -eq "OpenCode Private" -and
-      ($_.Publisher -eq "GreenHatx" -or $_.PSChildName -match "^\{[0-9A-Fa-f-]+\}$")
-    } |
-    Select-Object -First 1
-}
-
-function Invoke-MsiUninstall($install) {
-  $productCode = $install.PSChildName
-  if ($productCode -notmatch "^\{[0-9A-Fa-f-]+\}$") {
-    if ($install.UninstallString -match "\{[0-9A-Fa-f-]+\}") {
-      $productCode = $Matches[0]
-    } else {
-      throw "Could not find MSI product code for OpenCode Private."
-    }
-  }
-
-  $args = @("/x", $productCode)
-  if ($Quiet) {
-    $args += @("/qn", "/norestart")
-  } else {
-    $args += @("/passive", "/norestart")
-  }
-
-  Write-Host "Uninstalling OpenCode Private ($productCode)..."
-  $process = Start-Process -FilePath "msiexec.exe" -ArgumentList $args -Wait -PassThru
-  if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) {
-    throw "msiexec failed with exit code $($process.ExitCode)."
-  }
-}
-
-function Remove-PathIfExists($path, $label) {
-  if (!(Test-Path -LiteralPath $path)) {
+function Invoke-Step([string]$description, [scriptblock]$action) {
+  if ($DryRun) {
+    Write-Host "[dry-run] $description"
     return
   }
-
-  Write-Host "Removing $label`: $path"
-  Remove-Item -LiteralPath $path -Recurse -Force
+  Write-Host $description
+  try {
+    & $action
+  } catch {
+    $failures.Add("$description -> $($_.Exception.Message)")
+    Write-Warning "$description failed: $($_.Exception.Message)"
+  }
 }
 
-$install = Get-OpenCodePrivateInstall
-if ($install) {
-  Get-Process -Name "opencode-private", "opencode" -ErrorAction SilentlyContinue | Stop-Process -Force
-  Invoke-MsiUninstall $install
-} else {
-  Write-Host "OpenCode Private MSI install not found."
+function Remove-PathIfExists([string]$path, [string]$label) {
+  if (!(Test-Path -LiteralPath $path)) { return }
+  Invoke-Step "Removing $label`: $path" { Remove-Item -LiteralPath $path -Recurse -Force }
 }
 
-Remove-PathIfExists (Join-Path $env:LOCALAPPDATA "OpenCode Private") "install directory"
+function Test-Admin {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  return (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-Native([string]$file, [string[]]$arguments) {
+  # Start-Process refuses an empty ArgumentList, so it is passed only when there is one.
+  $options = @{ FilePath = $file; Wait = $true; PassThru = $true }
+  if ($arguments -and $arguments.Count -gt 0) { $options.ArgumentList = $arguments }
+  $process = Start-Process @options
+  # 3010: success, restart required. 1605: product already gone.
+  if (@(0, 3010, 1605) -notcontains $process.ExitCode) {
+    throw "$file exited with code $($process.ExitCode)"
+  }
+}
+
+# 1. Running copies hold files open, so stop them first. The MSI runs OpenCode through its own
+#    bun.exe, which is stopped only when it runs from an OpenCode directory.
+$running = @(Get-Process -Name "opencode", "opencode-private" -ErrorAction SilentlyContinue)
+$running += @(Get-Process -Name "bun" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path -match "\\(OpenCode Private|\.opencode)\\" })
+foreach ($process in ($running | Sort-Object Id -Unique)) {
+  $id = $process.Id
+  Invoke-Step "Stopping $($process.ProcessName) (pid $id)" { Stop-Process -Id $id -Force }
+}
+
+# 2. Everything registered under Apps & features: OpenCode Private MSIs and the public installers.
+$uninstallRoots = @(
+  "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+  "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+  "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+)
+$installs = @(Get-ItemProperty -Path $uninstallRoots -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match "^opencode(\s|-|$)" })
+if ($installs.Count -eq 0) { Write-Host "No OpenCode entry found under Apps & features." }
+
+foreach ($install in $installs) {
+  $name = "$($install.DisplayName) $($install.DisplayVersion)".Trim()
+  if ($install.PSPath -like "*HKEY_LOCAL_MACHINE*" -and !(Test-Admin)) {
+    $failures.Add("$name is installed for all users; run this script as administrator to remove it.")
+    Write-Warning "$name is installed for all users; run this script as administrator to remove it."
+    continue
+  }
+
+  $productCode = $null
+  if ($install.PSChildName -match "^\{[0-9A-Fa-f-]{36}\}$") { $productCode = $install.PSChildName }
+  if (!$productCode -and "$($install.UninstallString)" -match "msiexec.*(\{[0-9A-Fa-f-]{36}\})") {
+    $productCode = $Matches[1]
+  }
+
+  if ($productCode) {
+    $msiArguments = @("/x", $productCode, "/norestart")
+    if ($Quiet) { $msiArguments += "/qn" } else { $msiArguments += "/passive" }
+    Invoke-Step "Uninstalling $name (MSI $productCode)" { Invoke-Native "msiexec.exe" $msiArguments }
+    continue
+  }
+
+  # Non-MSI installers (NSIS, Inno) register their own uninstaller; /S is the silent switch for NSIS.
+  $command = "$($install.QuietUninstallString)"
+  if (!$command) { $command = "$($install.UninstallString)" }
+  if (!$command) {
+    $failures.Add("$name has no uninstall command; remove it from Settings > Apps.")
+    continue
+  }
+  $file = $command
+  $rest = ""
+  if ($command -match '^\s*"([^"]+)"\s*(.*)$') {
+    $file = $Matches[1]
+    $rest = $Matches[2]
+  } elseif ($command -match '^\s*(\S+)\s*(.*)$') {
+    $file = $Matches[1]
+    $rest = $Matches[2]
+  }
+  $exeArguments = @()
+  if ($rest) { $exeArguments += $rest }
+  if (!$install.QuietUninstallString -and $Quiet) { $exeArguments += "/S" }
+  Invoke-Step "Uninstalling $name ($file)" { Invoke-Native $file $exeArguments }
+}
+
+# 3. Copies installed through package managers.
+$npmPackage = Join-Path $env:APPDATA "npm\node_modules\opencode-ai"
+if (Test-Path -LiteralPath $npmPackage) {
+  if (Get-Command npm -ErrorAction SilentlyContinue) {
+    Invoke-Step "Uninstalling the npm global package opencode-ai" { & npm uninstall -g opencode-ai | Out-Host }
+  }
+  # Removed directly as well, in case npm is gone or left the shims behind.
+  Remove-PathIfExists $npmPackage "npm package"
+  foreach ($shim in @("opencode", "opencode.cmd", "opencode.ps1")) {
+    Remove-PathIfExists (Join-Path $env:APPDATA "npm\$shim") "npm shim"
+  }
+}
+
+$bunPackage = Join-Path $profileRoot ".bun\install\global\node_modules\opencode-ai"
+if (Test-Path -LiteralPath $bunPackage) {
+  if (Get-Command bun -ErrorAction SilentlyContinue) {
+    Invoke-Step "Uninstalling the bun global package opencode-ai" { & bun remove -g opencode-ai | Out-Host }
+  }
+  Remove-PathIfExists $bunPackage "bun package"
+  foreach ($shim in @("opencode.exe", "opencode.bunx", "opencode.cmd")) {
+    Remove-PathIfExists (Join-Path $profileRoot ".bun\bin\$shim") "bun shim"
+  }
+}
+
+$scoopRoot = $env:SCOOP
+if (!$scoopRoot) { $scoopRoot = Join-Path $profileRoot "scoop" }
+if ((Test-Path -LiteralPath (Join-Path $scoopRoot "apps\opencode")) -and (Get-Command scoop -ErrorAction SilentlyContinue)) {
+  Invoke-Step "Uninstalling the scoop package opencode" { & scoop uninstall opencode | Out-Host }
+}
+
+if ($env:ChocolateyInstall -and (Test-Path -LiteralPath (Join-Path $env:ChocolateyInstall "lib\opencode"))) {
+  if (Test-Admin) {
+    Invoke-Step "Uninstalling the chocolatey package opencode" { & choco uninstall opencode -y | Out-Host }
+  } else {
+    $failures.Add("OpenCode is installed with chocolatey; run this script as administrator to remove it.")
+  }
+}
+
+# 4. Directories the installers leave behind: the MSI's install folder and the install script's.
+Remove-PathIfExists (Join-Path $env:LOCALAPPDATA "OpenCode Private") "OpenCode Private install directory"
+Remove-PathIfExists (Join-Path $profileRoot ".opencode") "install script directory"
+if (Test-Path "HKCU:\Software\GreenHatx\OpenCodePrivate") {
+  Invoke-Step "Removing registry key HKCU\Software\GreenHatx\OpenCodePrivate" {
+    Remove-Item "HKCU:\Software\GreenHatx\OpenCodePrivate" -Recurse -Force
+  }
+}
+
+# 5. PATH entries that pointed at the removed directories.
+$userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
+if ($userPath) {
+  $trim = [char[]]@("\", "/")
+  $stale = @(
+    (Join-Path $env:LOCALAPPDATA "OpenCode Private\bin"),
+    (Join-Path $profileRoot ".opencode\bin")
+  ) | ForEach-Object { $_.TrimEnd($trim).ToLowerInvariant() }
+  $parts = @($userPath -split ";" | Where-Object { $_ })
+  $kept = @($parts | Where-Object { $stale -notcontains $_.TrimEnd($trim).ToLowerInvariant() })
+  if ($kept.Count -ne $parts.Count) {
+    Invoke-Step "Removing OpenCode directories from the user PATH" {
+      [Environment]::SetEnvironmentVariable("PATH", ($kept -join ";"), "User")
+    }
+  }
+}
+
+# 6. Config. OPENCODE_CONFIG may have been set by hand for an older install.
+if ([Environment]::GetEnvironmentVariable("OPENCODE_CONFIG", "User")) {
+  Invoke-Step "Removing the user environment variable OPENCODE_CONFIG" {
+    [Environment]::SetEnvironmentVariable("OPENCODE_CONFIG", $null, "User")
+  }
+}
 
 if (!$KeepConfig) {
-  Remove-PathIfExists (Join-Path $env:USERPROFILE ".config\opencode.json") "config file"
-  Remove-PathIfExists (Join-Path $env:USERPROFILE ".config\opencode") "config directory"
+  $configs = @(
+    (Join-Path $profileRoot ".config\opencode.json"),
+    (Join-Path $profileRoot ".config\opencode.jsonc"),
+    (Join-Path $profileRoot ".config\opencode")
+  ) | Where-Object { Test-Path -LiteralPath $_ }
+  if (@($configs).Count -gt 0) {
+    # The config holds the gateway URL and API key, so it is kept aside rather than lost.
+    $backup = Join-Path $profileRoot ("opencode-config-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+    Invoke-Step "Backing up config to $backup" {
+      New-Item -ItemType Directory -Force -Path $backup | Out-Null
+      foreach ($config in $configs) { Copy-Item -LiteralPath $config -Destination $backup -Recurse -Force }
+    }
+    # Removed only once the backup exists, so a failed backup never costs the user their config.
+    if ($DryRun -or (Test-Path -LiteralPath $backup)) {
+      foreach ($config in $configs) { Remove-PathIfExists $config "config" }
+    }
+  }
 }
 
 if (!$KeepData) {
+  # OpenCode keeps XDG-style directories under the profile on Windows as well.
+  Remove-PathIfExists (Join-Path $profileRoot ".local\share\opencode") "data directory"
+  Remove-PathIfExists (Join-Path $profileRoot ".local\state\opencode") "state directory"
+  Remove-PathIfExists (Join-Path $profileRoot ".cache\opencode") "cache directory"
   Remove-PathIfExists (Join-Path $env:APPDATA "opencode") "app data"
   Remove-PathIfExists (Join-Path $env:LOCALAPPDATA "opencode") "local app data"
   Remove-PathIfExists (Join-Path $env:LOCALAPPDATA "opencode-private") "private local app data"
 }
 
-Write-Host "OpenCode Private uninstall complete."
+# 7. Report anything still reachable. PATH is re-read so this terminal's stale copy is ignored.
+if (!$DryRun) {
+  $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" +
+    [Environment]::GetEnvironmentVariable("PATH", "User")
+  $left = @(Get-Command "opencode", "opencode-private" -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+  foreach ($path in $left) { $failures.Add("Still on PATH: $path") }
+}
+
+Write-Host ""
+if ($failures.Count -gt 0) {
+  Write-Warning "Finished with $($failures.Count) item(s) to check:"
+  foreach ($failure in $failures) { Write-Host " - $failure" }
+  exit 1
+}
+if ($DryRun) {
+  Write-Host "Dry run complete. Run again without -DryRun to remove the items above."
+  exit 0
+}
+Write-Host "OpenCode removed. Open a new terminal so the PATH change takes effect."
+exit 0

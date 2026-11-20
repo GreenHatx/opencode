@@ -258,6 +258,41 @@ jobs:
           # The refused upgrade leaves LASTEXITCODE non-zero, which the runner would report as the step's result.
           exit 0
 
+      - name: Smoke test uninstall script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $script = Join-Path $PWD "packages\opencode\dist\uninstall-windows-private.ps1"
+          $installDir = Join-Path $env:LOCALAPPDATA "OpenCode Private"
+          $config = Join-Path $env:USERPROFILE ".config\opencode.json"
+          $entry = {
+            Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq "OpenCode Private" }
+          }
+          # A leftover from an install-script copy, which the script must also clean up.
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE ".opencode\bin") | Out-Null
+          if (!(& $entry)) { throw "The MSI is not registered before uninstall." }
+
+          # Windows PowerShell 5.1 is what users run, so the script is tested with it.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -DryRun
+          if ($LASTEXITCODE -ne 0) { throw "Dry run failed with exit code $LASTEXITCODE" }
+          if (!(Test-Path $installDir) -or !(Test-Path $config)) { throw "Dry run removed files." }
+
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Quiet
+          if ($LASTEXITCODE -ne 0) { throw "Uninstall failed with exit code $LASTEXITCODE" }
+
+          if (& $entry) { throw "The MSI is still registered." }
+          foreach ($path in @($installDir, $config, (Join-Path $env:USERPROFILE ".opencode"))) {
+            if (Test-Path $path) { throw "Left behind: $path" }
+          }
+          $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
+          if ($userPath -match "OpenCode Private") { throw "User PATH still names OpenCode Private: $userPath" }
+          $backup = @(Get-ChildItem $env:USERPROFILE -Directory -Filter "opencode-config-backup-*")
+          if ($backup.Count -ne 1 -or !(Test-Path (Join-Path $backup[0].FullName "opencode.json"))) {
+            throw "The config was not backed up before removal."
+          }
+          Write-Host "Uninstall removed the MSI, its PATH entry and leftovers, and backed up the config."
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: opencode-private-windows-x64-msi
