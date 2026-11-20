@@ -49,15 +49,33 @@ export async function run() {
     (error) => {
       spinner.stop("Could not list models", 1)
       prompts.log.warn(failureHint(error))
-      return [] as string[]
+      return [] as Model[]
     },
   )
   const model = models.length
-    ? await prompts.select({ message: "Model", options: models.map((id) => ({ value: id, label: id })) })
+    ? await prompts.select({ message: "Model", options: models.map((item) => ({ value: item.id, label: item.id })) })
     : await prompts.text({ message: "Model name", validate: (value) => (value?.trim() ? undefined : "Required") })
   if (prompts.isCancel(model)) return cancelled()
 
-  const file = await write({ baseURL: gateway.baseURL, apiKey: apiKey ?? "", model: model.trim(), models })
+  // Without a context window OpenCode reserves 32k output tokens per request and never compacts on
+  // its own, which a smaller gateway model rejects on every turn. Ask when the gateway does not say.
+  const reported = models.find((item) => item.id === model.trim())?.context
+  const context =
+    reported ??
+    (await prompts.text({
+      message: `Context window of ${model.trim()} in tokens (ask your administrator if unsure)`,
+      initialValue: String(DEFAULT_CONTEXT),
+      validate: validateContext,
+    }))
+  if (prompts.isCancel(context)) return cancelled()
+
+  const file = await write({
+    baseURL: gateway.baseURL,
+    apiKey: apiKey ?? "",
+    model: model.trim(),
+    models,
+    context: Number(context),
+  })
   prompts.outro(`Saved to ${file}. Run \`opencode setup\` again to change it.`)
   return true
 }
@@ -66,6 +84,12 @@ function cancelled() {
   prompts.cancel("Gateway not configured. Run `opencode setup` whenever you are ready.")
   return false
 }
+
+/** A model the gateway lists, with its context window when the gateway reports one. */
+type Model = { id: string; context?: number }
+
+/** Used for models whose context window the gateway does not report and the user did not change. */
+export const DEFAULT_CONTEXT = 32_768
 
 export async function listModels(url: string, apiKey: string) {
   const response = await fetch(url, {
@@ -76,31 +100,43 @@ export async function listModels(url: string, apiKey: string) {
   const body: unknown = await response.json()
   const data = typeof body === "object" && body !== null && "data" in body && Array.isArray(body.data) ? body.data : []
   return data
-    .flatMap((item: unknown) =>
-      typeof item === "object" && item !== null && "id" in item && typeof item.id === "string" && item.id
-        ? [item.id]
-        : [],
-    )
-    .toSorted((a, b) => a.localeCompare(b))
+    .flatMap((item: unknown): Model[] => {
+      if (typeof item !== "object" || item === null || !("id" in item) || typeof item.id !== "string" || !item.id)
+        return []
+      const context = reportedContext(item)
+      return [context ? { id: item.id, context } : { id: item.id }]
+    })
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+}
+
+// OpenAI's own model list has no context window; vLLM, LM Studio, OpenRouter and Groq each add one
+// under a different name.
+function reportedContext(item: object) {
+  const fields = item as Record<string, unknown>
+  return ["max_model_len", "context_length", "context_window", "max_context_length"]
+    .map((key) => fields[key])
+    .find((value): value is number => typeof value === "number" && Number.isInteger(value) && value > 0)
 }
 
 export async function write(
-  input: { baseURL: string; apiKey: string; model: string; models: readonly string[] },
+  input: { baseURL: string; apiKey: string; model: string; models: readonly Model[]; context: number },
   file = configFile(),
 ) {
   const current = await fs.readFile(file, "utf8").catch(() => "")
   const provider = ["provider", EnterprisePolicy.PROVIDER_ID]
   // Every model the key can use is written, so switching models later needs no second setup. A
-  // typed model that the gateway did not list is kept as well. Limits are left out rather than
-  // invented: without them OpenCode sends its own output cap and skips auto-compaction.
-  const ids = [...new Set([...input.models, input.model])]
+  // typed model that the gateway did not list is kept as well. Each gets a limit, because without one
+  // OpenCode asks for 32k output tokens and never compacts, which small context windows reject.
+  const models = [...input.models, { id: input.model }].filter(
+    (item, index, all) => all.findIndex((other) => other.id === item.id) === index,
+  )
   const edits: [string[], unknown][] = [
     [["$schema"], parse(current)?.$schema ?? EnterprisePolicy.configSchemaURL(process.env)],
     [[...provider, "name"], EnterprisePolicy.PROVIDER_NAME],
     [[...provider, "npm"], "@ai-sdk/openai-compatible"],
     [[...provider, "options", "baseURL"], input.baseURL],
     [[...provider, "options", "apiKey"], input.apiKey || undefined],
-    [[...provider, "models"], Object.fromEntries(ids.map((id) => [id, { name: id }]))],
+    [[...provider, "models"], Object.fromEntries(models.map((item) => [item.id, entry(item, input.context)]))],
     // "provider/model" is split on the first slash, so gateway IDs that contain slashes stay intact.
     [["model"], `${EnterprisePolicy.PROVIDER_ID}/${input.model}`],
     [["small_model"], `${EnterprisePolicy.PROVIDER_ID}/${input.model}`],
@@ -113,6 +149,18 @@ export async function write(
   await fs.mkdir(path.dirname(file), { recursive: true })
   await fs.writeFile(file, next.endsWith("\n") ? next : `${next}\n`)
   return file
+}
+
+// A quarter of the window, capped at 8k, leaves room for the conversation and keeps replies whole.
+function entry(model: Model, fallback: number) {
+  const context = model.context ?? fallback
+  return { name: model.id, limit: { context, output: Math.min(8192, Math.floor(context / 4)) } }
+}
+
+export function validateContext(value: string | undefined) {
+  const tokens = Number(value?.trim())
+  if (!Number.isInteger(tokens) || tokens < 1024) return "Enter the number of tokens, for example 32768"
+  return undefined
 }
 
 /** Normalizes what the user typed into the chat base URL and the model-list URL. */

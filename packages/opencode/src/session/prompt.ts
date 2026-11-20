@@ -103,6 +103,19 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
+// True when the history holds a finished compaction and no assistant turn has succeeded since it.
+// filterCompacted does not keep chronological order, so recency is read from the monotonic IDs.
+function rejectedRightAfterCompaction(msgs: SessionV1.WithParts[]) {
+  const assistants = msgs.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info] : []))
+  const summary = assistants
+    .filter((info) => info.summary && info.finish && !info.error)
+    .map((info) => info.id)
+    .toSorted()
+    .at(-1)
+  if (!summary) return false
+  return !assistants.some((info) => !info.summary && info.id > summary && info.finish && !info.error)
+}
+
 export interface Interface {
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
   readonly prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
@@ -1413,6 +1426,19 @@ export const layer = Layer.effect(
             }
 
             if (result === "stop") return "break" as const
+            // A provider that rejects the first request after a compaction will reject the next one too, so
+            // compacting again only repeats the same summary. This is what happens when a model's configured
+            // limits are larger than what the gateway serves; stop with an explanation instead of looping.
+            if (result === "compact" && !handle.message.finish && rejectedRightAfterCompaction(msgs)) {
+              handle.message.error = new SessionV1.ContextOverflowError({
+                message:
+                  "The model rejected the request as too large right after the conversation was compacted. Check that limit.context and limit.output for this model in your config match what the provider serves, or start a new session.",
+              }).toObject()
+              handle.message.finish = "error"
+              yield* sessions.updateMessage(handle.message)
+              yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+              return "break" as const
+            }
             if (result === "compact") {
               yield* compaction.create({
                 sessionID,

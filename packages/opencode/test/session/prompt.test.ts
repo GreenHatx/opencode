@@ -582,6 +582,45 @@ it.instance("loop stops provider overflow instead of auto-compacting when disabl
   }),
 )
 
+it.instance("loop stops when the provider still overflows right after a compaction", () =>
+  Effect.gen(function* () {
+    // The enterprise policy only loads its allowed providers, so the test model is served as one of them.
+    const { llm } = yield* useServerConfig((url) => ({
+      model: "kurumici/test-model",
+      provider: { kurumici: { ...cfg.provider.test, id: "kurumici", options: { apiKey: "test-key", baseURL: url } } },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+
+    // A gateway that serves less context than the request assumes rejects every turn, compacted or not.
+    const tooLarge = { error: { message: "This model's maximum context length is 8192 tokens" } }
+    yield* llm.error(400, tooLarge)
+    yield* llm.text("first summary")
+    yield* llm.error(400, tooLarge)
+    yield* llm.text("second summary")
+    yield* llm.error(400, tooLarge)
+    yield* llm.text("never reached")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+
+    expect(yield* llm.calls).toBe(3)
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") {
+      expect(result.info.error?.name).toBe("ContextOverflowError")
+      expect(result.info.finish).toBe("error")
+    }
+    expect(messages.filter((message) => message.parts.some((part) => part.type === "compaction"))).toHaveLength(1)
+  }),
+)
+
 noLLMServer.instance.skip(
   "prompt emits v2 prompted and synthetic events (v2 projector disabled)",
   () =>

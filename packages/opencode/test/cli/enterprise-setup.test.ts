@@ -48,7 +48,8 @@ describe("EnterpriseSetup config", () => {
         baseURL: "https://gw.internal.local/v1",
         apiKey: "secret",
         model: "openai/glm-4.7-flash",
-        models: ["openai/glm-4.7-flash", "zeta"],
+        models: [{ id: "openai/glm-4.7-flash", context: 131072 }, { id: "zeta" }],
+        context: 16384,
       },
       file,
     )
@@ -62,7 +63,11 @@ describe("EnterpriseSetup config", () => {
           name: "Kurum Ici LLM",
           npm: "@ai-sdk/openai-compatible",
           options: { baseURL: "https://gw.internal.local/v1", apiKey: "secret" },
-          models: { "openai/glm-4.7-flash": { name: "openai/glm-4.7-flash" }, zeta: { name: "zeta" } },
+          // A reported window is kept; the others get the one the user confirmed.
+          models: {
+            "openai/glm-4.7-flash": { name: "openai/glm-4.7-flash", limit: { context: 131072, output: 8192 } },
+            zeta: { name: "zeta", limit: { context: 16384, output: 4096 } },
+          },
         },
       },
       model: "kurumici/openai/glm-4.7-flash",
@@ -88,7 +93,7 @@ describe("EnterpriseSetup config", () => {
     )
 
     await EnterpriseSetup.write(
-      { baseURL: "https://gw.internal.local/v1", apiKey: "", model: "typed", models: [] },
+      { baseURL: "https://gw.internal.local/v1", apiKey: "", model: "typed", models: [], context: 32768 },
       file,
     )
     const text = await fs.readFile(file, "utf8")
@@ -98,7 +103,18 @@ describe("EnterpriseSetup config", () => {
     expect(written.theme).toBe("nord")
     expect(written.model).toBe("kurumici/typed")
     expect(written.provider.kurumici.options).toEqual({ baseURL: "https://gw.internal.local/v1" })
-    expect(written.provider.kurumici.models).toEqual({ typed: { name: "typed" } })
+    expect(written.provider.kurumici.models).toEqual({
+      typed: { name: "typed", limit: { context: 32768, output: 8192 } },
+    })
+  })
+})
+
+describe("EnterpriseSetup.validateContext", () => {
+  test("accepts a token count and rejects anything else", () => {
+    expect(EnterpriseSetup.validateContext(" 32768 ")).toBeUndefined()
+    expect(EnterpriseSetup.validateContext("")).toContain("number of tokens")
+    expect(EnterpriseSetup.validateContext("32k")).toContain("number of tokens")
+    expect(EnterpriseSetup.validateContext("512")).toContain("number of tokens")
   })
 })
 
@@ -110,14 +126,21 @@ describe("EnterpriseSetup.listModels", () => {
       fetch: (request) => {
         seen.push(request.headers.get("authorization"))
         return Response.json({
-          data: [{ id: "zeta" }, { id: "" }, { object: "model" }, { id: "openai/glm-4.7-flash" }],
+          data: [
+            { id: "zeta" },
+            { id: "" },
+            { object: "model" },
+            { id: "openai/glm-4.7-flash", max_model_len: 131072 },
+            { id: "lm", context_length: 8192.5 },
+          ],
         })
       },
     })
     try {
       expect(await EnterpriseSetup.listModels(`http://127.0.0.1:${server.port}/v1/models`, "secret")).toEqual([
-        "openai/glm-4.7-flash",
-        "zeta",
+        { id: "lm" },
+        { id: "openai/glm-4.7-flash", context: 131072 },
+        { id: "zeta" },
       ])
       expect(seen).toEqual(["Bearer secret"])
     } finally {
