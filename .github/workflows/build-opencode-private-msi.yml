@@ -265,9 +265,12 @@ jobs:
           $script = Join-Path $PWD "packages\opencode\dist\uninstall-windows-private.ps1"
           $installDir = Join-Path $env:LOCALAPPDATA "OpenCode Private"
           $config = Join-Path $env:USERPROFILE ".config\opencode.json"
+          # Asked of Windows Installer: a per-user MSI is not listed under the HKCU Uninstall key.
           $entry = {
-            Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
-              Where-Object { $_.DisplayName -eq "OpenCode Private" }
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $list = $installer.GetType().InvokeMember("RelatedProducts", [Reflection.BindingFlags]::GetProperty, $null,
+              $installer, @("{1F8C375D-6316-4A20-967C-3FA2B098EAA1}"))
+            ($list.GetType().InvokeMember("Count", [Reflection.BindingFlags]::GetProperty, $null, $list, @())) -gt 0
           }
           # A leftover from an install-script copy, which the script must also clean up.
           New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE ".opencode\bin") | Out-Null

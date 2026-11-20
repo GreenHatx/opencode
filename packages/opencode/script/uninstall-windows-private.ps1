@@ -78,15 +78,54 @@ foreach ($process in ($running | Sort-Object Id -Unique)) {
   Invoke-Step "Stopping $($process.ProcessName) (pid $id)" { Stop-Process -Id $id -Force }
 }
 
-# 2. Everything registered under Apps & features: OpenCode Private MSIs and the public installers.
+# 2. MSIs, read from Windows Installer itself: a per-user MSI is not listed under the HKCU
+#    Uninstall key, so the registry alone misses OpenCode Private. Every product is matched by
+#    name, and OpenCode Private also by its UpgradeCode in case a build was renamed.
+$upgradeCode = "{1F8C375D-6316-4A20-967C-3FA2B098EAA1}"
+$installer = New-Object -ComObject WindowsInstaller.Installer
+function Get-ComProperty($target, [string]$name, [object[]]$arguments) {
+  return $target.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $target, $arguments)
+}
+function Get-MsiProperty([string]$name, [object[]]$arguments) {
+  try { return Get-ComProperty $installer $name $arguments } catch { return $null }
+}
+# Windows Installer lists are COM StringLists; they are read by index so no PowerShell version
+# has to guess whether to enumerate them.
+function Get-MsiList([string]$name, [object[]]$arguments) {
+  try { $list = Get-ComProperty $installer $name $arguments } catch { return @() }
+  $items = @()
+  $count = Get-ComProperty $list "Count" @()
+  for ($i = 0; $i -lt $count; $i++) { $items += "$(Get-ComProperty $list 'Item' @($i))" }
+  return $items
+}
+$related = @(Get-MsiList "RelatedProducts" @($upgradeCode))
+$msis = @(@(Get-MsiList "Products" @()) | Where-Object {
+    $related -contains $_ -or "$(Get-MsiProperty 'ProductInfo' @($_, 'ProductName'))" -match "^opencode(\s|-|$)"
+  })
+$handled = @{}
+foreach ($productCode in $msis) {
+  $handled[$productCode.ToUpperInvariant()] = $true
+  $name = "$(Get-MsiProperty 'ProductInfo' @($productCode, 'ProductName')) $(Get-MsiProperty 'ProductInfo' @($productCode, 'VersionString'))".Trim()
+  # AssignmentType 1 is a per-machine install, which only an administrator can remove.
+  if ("$(Get-MsiProperty 'ProductInfo' @($productCode, 'AssignmentType'))" -eq "1" -and !(Test-Admin)) {
+    $failures.Add("$name is installed for all users; run this script as administrator to remove it.")
+    Write-Warning "$name is installed for all users; run this script as administrator to remove it."
+    continue
+  }
+  $msiArguments = @("/x", $productCode, "/norestart")
+  if ($Quiet) { $msiArguments += "/qn" } else { $msiArguments += "/passive" }
+  Invoke-Step "Uninstalling $name (MSI $productCode)" { Invoke-Native "msiexec.exe" $msiArguments }
+}
+
+# 3. Other installers registered under Apps & features (NSIS, Inno), skipping the MSIs above.
 $uninstallRoots = @(
   "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
   "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
   "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
 )
 $installs = @(Get-ItemProperty -Path $uninstallRoots -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -match "^opencode(\s|-|$)" })
-if ($installs.Count -eq 0) { Write-Host "No OpenCode entry found under Apps & features." }
+    Where-Object { $_.DisplayName -match "^opencode(\s|-|$)" -and !$handled.ContainsKey($_.PSChildName.ToUpperInvariant()) })
+if ($msis.Count -eq 0 -and $installs.Count -eq 0) { Write-Host "No OpenCode entry found under Apps & features." }
 
 foreach ($install in $installs) {
   $name = "$($install.DisplayName) $($install.DisplayVersion)".Trim()
@@ -96,13 +135,9 @@ foreach ($install in $installs) {
     continue
   }
 
-  $productCode = $null
-  if ($install.PSChildName -match "^\{[0-9A-Fa-f-]{36}\}$") { $productCode = $install.PSChildName }
-  if (!$productCode -and "$($install.UninstallString)" -match "msiexec.*(\{[0-9A-Fa-f-]{36}\})") {
+  # An MSI that Windows Installer no longer knows: msiexec answers 1605, which counts as removed.
+  if ("$($install.UninstallString)" -match "msiexec.*(\{[0-9A-Fa-f-]{36}\})") {
     $productCode = $Matches[1]
-  }
-
-  if ($productCode) {
     $msiArguments = @("/x", $productCode, "/norestart")
     if ($Quiet) { $msiArguments += "/qn" } else { $msiArguments += "/passive" }
     Invoke-Step "Uninstalling $name (MSI $productCode)" { Invoke-Native "msiexec.exe" $msiArguments }
@@ -131,7 +166,7 @@ foreach ($install in $installs) {
   Invoke-Step "Uninstalling $name ($file)" { Invoke-Native $file $exeArguments }
 }
 
-# 3. Copies installed through package managers.
+# 4. Copies installed through package managers.
 $npmPackage = Join-Path $env:APPDATA "npm\node_modules\opencode-ai"
 if (Test-Path -LiteralPath $npmPackage) {
   if (Get-Command npm -ErrorAction SilentlyContinue) {
@@ -169,7 +204,7 @@ if ($env:ChocolateyInstall -and (Test-Path -LiteralPath (Join-Path $env:Chocolat
   }
 }
 
-# 4. Directories the installers leave behind: the MSI's install folder and the install script's.
+# 5. Directories the installers leave behind: the MSI's install folder and the install script's.
 Remove-PathIfExists (Join-Path $env:LOCALAPPDATA "OpenCode Private") "OpenCode Private install directory"
 Remove-PathIfExists (Join-Path $profileRoot ".opencode") "install script directory"
 if (Test-Path "HKCU:\Software\GreenHatx\OpenCodePrivate") {
@@ -178,7 +213,7 @@ if (Test-Path "HKCU:\Software\GreenHatx\OpenCodePrivate") {
   }
 }
 
-# 5. PATH entries that pointed at the removed directories.
+# 6. PATH entries that pointed at the removed directories.
 $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
 if ($userPath) {
   $trim = [char[]]@("\", "/")
@@ -195,7 +230,7 @@ if ($userPath) {
   }
 }
 
-# 6. Config. OPENCODE_CONFIG may have been set by hand for an older install.
+# 7. Config. OPENCODE_CONFIG may have been set by hand for an older install.
 if ([Environment]::GetEnvironmentVariable("OPENCODE_CONFIG", "User")) {
   Invoke-Step "Removing the user environment variable OPENCODE_CONFIG" {
     [Environment]::SetEnvironmentVariable("OPENCODE_CONFIG", $null, "User")
@@ -232,7 +267,7 @@ if (!$KeepData) {
   Remove-PathIfExists (Join-Path $env:LOCALAPPDATA "opencode-private") "private local app data"
 }
 
-# 7. Report anything still reachable. PATH is re-read so this terminal's stale copy is ignored.
+# 8. Report anything still reachable. PATH is re-read so this terminal's stale copy is ignored.
 if (!$DryRun) {
   $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" +
     [Environment]::GetEnvironmentVariable("PATH", "User")
