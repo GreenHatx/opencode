@@ -89,10 +89,14 @@ function Get-ComProperty($target, [string]$name, [object[]]$arguments) {
 function Get-MsiProperty([string]$name, [object[]]$arguments) {
   try { return Get-ComProperty $installer $name $arguments } catch { return $null }
 }
-# Windows Installer lists are COM StringLists; they are read by index so no PowerShell version
-# has to guess whether to enumerate them.
+# Windows Installer lists are COM StringLists, read by index. The list is fetched with InvokeMember
+# directly: returning it from a function would let PowerShell unroll it into bare strings.
 function Get-MsiList([string]$name, [object[]]$arguments) {
-  try { $list = Get-ComProperty $installer $name $arguments } catch { return @() }
+  try {
+    $list = $installer.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $installer, $arguments)
+  } catch {
+    return @()
+  }
   $items = @()
   $count = Get-ComProperty $list "Count" @()
   for ($i = 0; $i -lt $count; $i++) { $items += "$(Get-ComProperty $list 'Item' @($i))" }
