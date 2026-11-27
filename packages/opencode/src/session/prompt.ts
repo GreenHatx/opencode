@@ -103,6 +103,24 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
+// The first assistant turn after the latest finished compaction, if there is one yet.
+function firstAfterCompaction(msgs: SessionV1.WithParts[], current?: SessionV1.Assistant) {
+  const assistants = [
+    ...msgs.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info] : [])),
+    ...(current ? [current] : []),
+  ]
+  const summary = assistants
+    .filter((info) => info.summary && info.finish && !info.error)
+    .map((info) => info.id)
+    .toSorted()
+    .at(-1)
+  if (!summary) return undefined
+  return assistants
+    .filter((info) => !info.summary && info.id > summary && info.finish && !info.error)
+    .toSorted((a, b) => (a.id < b.id ? -1 : 1))
+    .at(0)
+}
+
 // True when the history holds a finished compaction and no assistant turn has succeeded since it.
 // filterCompacted does not keep chronological order, so recency is read from the monotonic IDs.
 function rejectedRightAfterCompaction(msgs: SessionV1.WithParts[]) {
@@ -139,6 +157,32 @@ export const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const commands = yield* Command.Service
     const config = yield* Config.Service
+
+    // A compacted request still carries the system prompt, tools, summary and recent tail, so the first
+    // request after a compaction is the least any request can cost until the next one. When that floor
+    // already reaches the auto-compaction threshold (the context window is too small for this agent's
+    // fixed overhead), compacting again only reproduces it, so auto-compaction waits for the provider
+    // to reject a request instead.
+    const compactionWouldRepeat = Effect.fn("SessionPrompt.compactionWouldRepeat")(function* (
+      msgs: SessionV1.WithParts[],
+      model: Provider.Model,
+      current?: SessionV1.Assistant,
+    ) {
+      const floor = firstAfterCompaction(msgs, current)
+      if (!floor) return false
+      const repeats = yield* compaction.isOverflow({
+        tokens: { ...floor.tokens, total: undefined, output: 0, reasoning: 0 },
+        model,
+      })
+      if (repeats)
+        yield* Effect.logWarning("skipping auto-compaction: a compacted request already fills the usable context", {
+          "session.id": floor.sessionID,
+          model: model.id,
+          context: model.limit.context,
+          input: floor.tokens.input + floor.tokens.cache.read + floor.tokens.cache.write,
+        })
+      return repeats
+    })
     const permission = yield* Permission.Service
     const fsys = yield* FSUtil.Service
     const mcp = yield* MCP.Service
@@ -1277,7 +1321,8 @@ export const layer = Layer.effect(
           if (
             lastFinished &&
             lastFinished.summary !== true &&
-            (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
+            (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })) &&
+            !(yield* compactionWouldRepeat(msgs, model))
           ) {
             yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
             continue
@@ -1439,6 +1484,14 @@ export const layer = Layer.effect(
               yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
               return "break" as const
             }
+            // The provider accepted the turn but its usage crossed the auto-compaction threshold. When even
+            // a freshly compacted request is over it, compacting again would recur after every turn.
+            if (
+              result === "compact" &&
+              handle.message.finish &&
+              (yield* compactionWouldRepeat(msgs, model, handle.message))
+            )
+              return "continue" as const
             if (result === "compact") {
               yield* compaction.create({
                 sessionID,

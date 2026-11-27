@@ -621,6 +621,52 @@ it.instance("loop stops when the provider still overflows right after a compacti
   }),
 )
 
+it.instance("loop does not compact again when a compacted request already fills the usable context", () =>
+  Effect.gen(function* () {
+    // 10k context with 2k reserved for output leaves 8k usable before auto-compaction.
+    const { llm } = yield* useServerConfig((url) => ({
+      model: "kurumici/test-model",
+      provider: {
+        kurumici: {
+          ...cfg.provider.test,
+          id: "kurumici",
+          options: { apiKey: "test-key", baseURL: url },
+          models: {
+            "test-model": { ...cfg.provider.test.models["test-model"], limit: { context: 10_000, output: 2_000 } },
+          },
+        },
+      },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+
+    // System prompt, tools and the summary alone take 8.5k, so every compacted request lands over the
+    // threshold again: compacting once more would only repeat the cycle on each turn.
+    yield* llm.text("first answer", { usage: { input: 9_000, output: 10 } })
+    yield* llm.text("first summary")
+    yield* llm.text("what should I do next?", { usage: { input: 8_500, output: 10 } })
+    yield* llm.text("second summary")
+    yield* llm.text("what should I do next?", { usage: { input: 8_500, output: 10 } })
+    yield* llm.text("third summary")
+    yield* llm.text("never reached", { usage: { input: 8_500, output: 10 } })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+
+    expect(yield* llm.calls).toBe(3)
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
+    expect(messages.filter((message) => message.parts.some((part) => part.type === "compaction"))).toHaveLength(1)
+  }),
+)
+
 noLLMServer.instance.skip(
   "prompt emits v2 prompted and synthetic events (v2 projector disabled)",
   () =>
