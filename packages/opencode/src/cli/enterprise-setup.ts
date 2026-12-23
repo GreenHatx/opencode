@@ -21,13 +21,88 @@ export function configFile() {
   return candidates.find((file) => existsSync(file)) ?? candidates[0]
 }
 
-/** True once the config names a gateway for the enterprise provider. */
-export async function configured(file = configFile()) {
-  const text = await fs.readFile(file, "utf8").catch(() => "")
-  return typeof parse(text)?.provider?.[EnterprisePolicy.PROVIDER_ID]?.options?.baseURL === "string"
+/**
+ * Runs on every interactive launch. With no gateway configured it starts setup. When a config that
+ * names a gateway already exists, it asks once per file whether to keep using it, so an upgrade or a
+ * config carried over from another install is confirmed instead of silently taken or overwritten.
+ */
+export async function firstRun(marker = markerFile()) {
+  const found = await existing()
+  if (!found) return run()
+  if (await acknowledged(found.file, marker)) return true
+
+  prompts.intro("Existing OpenCode configuration found")
+  prompts.note(
+    [`File:    ${found.file}`, `Gateway: ${found.baseURL}`, `Model:   ${found.model ?? "(not set)"}`].join("\n"),
+  )
+  const keep = await prompts.select({
+    message: "Continue with this configuration?",
+    options: [
+      { value: true, label: "Yes, use it" },
+      { value: false, label: "No, set up the gateway again" },
+    ],
+  })
+  // Cancelling leaves the question for the next launch; OpenCode still opens with the config as is.
+  if (prompts.isCancel(keep)) return false
+  if (!keep) return run(found.file, marker)
+  await acknowledge(found.file, marker)
+  prompts.outro("Using the existing configuration. Run `opencode setup` to change it.")
+  return true
 }
 
-export async function run() {
+/** Config files OpenCode reads, highest precedence first: OPENCODE_CONFIG is merged over the global files. */
+export function candidateFiles() {
+  return [
+    ...(Flag.OPENCODE_CONFIG ? [Flag.OPENCODE_CONFIG] : []),
+    ...["opencode.jsonc", "opencode.json", "config.json"].map((file) => path.join(Global.Path.config, file)),
+  ]
+}
+
+/** The first config file that names a gateway for the enterprise provider, if any. */
+export async function existing(candidates = candidateFiles()) {
+  const configs = await Promise.all(
+    candidates.map(async (file) => ({ file, config: parse(await fs.readFile(file, "utf8").catch(() => "")) })),
+  )
+  const found = configs.find(
+    (item) => typeof item.config?.provider?.[EnterprisePolicy.PROVIDER_ID]?.options?.baseURL === "string",
+  )
+  if (!found) return undefined
+  return {
+    file: found.file,
+    baseURL: found.config.provider[EnterprisePolicy.PROVIDER_ID].options.baseURL as string,
+    model: typeof found.config.model === "string" ? found.config.model : undefined,
+  }
+}
+
+/** Where the config files the user has already confirmed are recorded. */
+export function markerFile() {
+  return path.join(Global.Path.state, "enterprise-setup.json")
+}
+
+export async function acknowledged(file: string, marker = markerFile()) {
+  return (await readAcknowledged(marker)).includes(normalize(file))
+}
+
+export async function acknowledge(file: string, marker = markerFile()) {
+  const files = await readAcknowledged(marker)
+  if (files.includes(normalize(file))) return
+  await fs.mkdir(path.dirname(marker), { recursive: true })
+  await fs.writeFile(marker, JSON.stringify({ acknowledged: [...files, normalize(file)] }, null, 2) + "\n")
+}
+
+async function readAcknowledged(marker: string) {
+  const content = parse(await fs.readFile(marker, "utf8").catch(() => ""))
+  const files: unknown = content?.acknowledged
+  return Array.isArray(files) ? files.filter((file): file is string => typeof file === "string") : []
+}
+
+// Windows paths compare case-insensitively.
+function normalize(file: string) {
+  const resolved = path.resolve(file)
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+export async function run(target = configFile(), marker = markerFile()) {
   prompts.intro("Connect your organization's AI gateway")
   const url = await prompts.text({
     message: "Gateway URL",
@@ -69,13 +144,18 @@ export async function run() {
     }))
   if (prompts.isCancel(context)) return cancelled()
 
-  const file = await write({
-    baseURL: gateway.baseURL,
-    apiKey: apiKey ?? "",
-    model: model.trim(),
-    models,
-    context: Number(context),
-  })
+  const file = await write(
+    {
+      baseURL: gateway.baseURL,
+      apiKey: apiKey ?? "",
+      model: model.trim(),
+      models,
+      context: Number(context),
+    },
+    target,
+  )
+  // A config the user has just written needs no "keep it?" question on the next launch.
+  await acknowledge(file, marker)
   prompts.outro(`Saved to ${file}. Run \`opencode setup\` again to change it.`)
   return true
 }
@@ -183,7 +263,7 @@ export function validateURL(value: string | undefined) {
 function failureHint(error: unknown) {
   const detail = error instanceof Error ? error.message : String(error)
   if (/certificate/i.test(detail))
-    return `${detail}\nThe gateway uses a certificate this machine does not trust. Point NODE_EXTRA_CA_CERTS at your organization's CA bundle, or enter the model name by hand.`
+    return `${detail}\nThe gateway uses a certificate this machine does not trust. OpenCode Private trusts the operating system's certificate store, so ask IT to install your organization's root CA there, or point NODE_EXTRA_CA_CERTS at a PEM bundle of it. You can also enter the model name by hand.`
   return `${detail}\nYou can enter the model name by hand.`
 }
 

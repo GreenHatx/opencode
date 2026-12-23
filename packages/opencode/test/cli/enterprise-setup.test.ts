@@ -39,9 +39,9 @@ describe("EnterpriseSetup.validateURL", () => {
 })
 
 describe("EnterpriseSetup config", () => {
-  test("writes a config the loader's schema accepts and reports it configured", async () => {
+  test("writes a config the loader's schema accepts and finds it afterwards", async () => {
     const file = await tempFile("opencode.json")
-    expect(await EnterpriseSetup.configured(file)).toBe(false)
+    expect(await EnterpriseSetup.existing([file])).toBeUndefined()
 
     await EnterpriseSetup.write(
       {
@@ -55,7 +55,11 @@ describe("EnterpriseSetup config", () => {
     )
     const text = await fs.readFile(file, "utf8")
 
-    expect(await EnterpriseSetup.configured(file)).toBe(true)
+    expect(await EnterpriseSetup.existing([file])).toEqual({
+      file,
+      baseURL: "https://gw.internal.local/v1",
+      model: "kurumici/openai/glm-4.7-flash",
+    })
     expect(JSON.parse(text)).toEqual({
       $schema: "https://schemas.internal.local/opencode/config.json",
       provider: {
@@ -106,6 +110,76 @@ describe("EnterpriseSetup config", () => {
     expect(written.provider.kurumici.models).toEqual({
       typed: { name: "typed", limit: { context: 32768, output: 8192 } },
     })
+  })
+})
+
+describe("EnterpriseSetup.existing", () => {
+  const writeConfig = async (file: string, content: string) => {
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, content)
+  }
+
+  test("returns the first candidate that names a gateway, skipping unreadable and gateway-less files", async () => {
+    const custom = await tempFile("custom.json")
+    const jsonc = path.join(path.dirname(custom), "opencode.jsonc")
+    const json = path.join(path.dirname(custom), "opencode.json")
+    const missing = path.join(path.dirname(custom), "config.json")
+    // The MSI seeds OPENCODE_CONFIG with the schema only; the gateway lives in a global file.
+    await writeConfig(custom, `{ "$schema": "https://schemas.internal.local/opencode/config.json" }`)
+    await writeConfig(jsonc, `{ "provider": { "kurumici": { "options": { "baseURL": 42 } } } }`)
+    await writeConfig(
+      json,
+      `{
+  // carried over from an earlier install
+  "model": "kurumici/glm",
+  "provider": { "kurumici": { "options": { "baseURL": "https://gw.internal.local/v1" } } },
+}`,
+    )
+
+    expect(await EnterpriseSetup.existing([custom, jsonc, json, missing])).toEqual({
+      file: json,
+      baseURL: "https://gw.internal.local/v1",
+      model: "kurumici/glm",
+    })
+    expect(await EnterpriseSetup.existing([custom, jsonc, missing])).toBeUndefined()
+  })
+
+  test("reports a config without a model", async () => {
+    const file = await tempFile("opencode.json")
+    await writeConfig(
+      file,
+      `{ "provider": { "kurumici": { "options": { "baseURL": "https://gw.internal.local/v1" } } } }`,
+    )
+    expect((await EnterpriseSetup.existing([file]))?.model).toBeUndefined()
+  })
+})
+
+describe("EnterpriseSetup acknowledgements", () => {
+  test("remembers each confirmed config file once, across calls", async () => {
+    const marker = await tempFile("state/enterprise-setup.json")
+    const first = path.join(path.dirname(marker), "..", "opencode.json")
+    const second = path.join(path.dirname(marker), "..", "other.json")
+
+    expect(await EnterpriseSetup.acknowledged(first, marker)).toBe(false)
+    await EnterpriseSetup.acknowledge(first, marker)
+    await EnterpriseSetup.acknowledge(first, marker)
+
+    expect(await EnterpriseSetup.acknowledged(first, marker)).toBe(true)
+    // A relative spelling of the same file counts as the same file.
+    expect(await EnterpriseSetup.acknowledged(path.relative(process.cwd(), first), marker)).toBe(true)
+    expect(await EnterpriseSetup.acknowledged(second, marker)).toBe(false)
+    expect(JSON.parse(await fs.readFile(marker, "utf8")).acknowledged).toEqual([path.resolve(first)])
+  })
+
+  test("treats a damaged marker as nothing confirmed and repairs it", async () => {
+    const marker = await tempFile("enterprise-setup.json")
+    const file = path.join(path.dirname(marker), "opencode.json")
+    await fs.mkdir(path.dirname(marker), { recursive: true })
+    await fs.writeFile(marker, "{ not json")
+
+    expect(await EnterpriseSetup.acknowledged(file, marker)).toBe(false)
+    await EnterpriseSetup.acknowledge(file, marker)
+    expect(await EnterpriseSetup.acknowledged(file, marker)).toBe(true)
   })
 })
 

@@ -11,6 +11,8 @@ export const SetupCommand = cmd({
       process.exitCode = 1
       return
     }
-    if (!(await EnterpriseSetup.run())) process.exitCode = 130
+    // Edit the config that is already in effect rather than writing a second one beside it.
+    const found = await EnterpriseSetup.existing()
+    if (!(await EnterpriseSetup.run(found?.file))) process.exitCode = 130
   },
 })

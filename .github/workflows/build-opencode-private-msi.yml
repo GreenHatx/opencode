@@ -123,8 +123,13 @@ jobs:
           set "OPENCODE_CONFIG=%USERPROFILE%\.config\opencode.json"
           if not exist "%USERPROFILE%\.config" mkdir "%USERPROFILE%\.config" >nul 2>nul
           if not exist "%OPENCODE_CONFIG%" copy /y "%ROOT%\config\opencode.default.json" "%OPENCODE_CONFIG%" >nul 2>nul
+          rem Trust the Windows certificate store, where IT deploys the corporate root CA, the way the
+          rem upstream binary does. That makes the NODE_TLS_REJECT_UNAUTHORIZED=0 workaround unnecessary,
+          rem so it is cleared here: this build always verifies TLS. NODE_EXTRA_CA_CERTS still applies.
+          set "NODE_USE_SYSTEM_CA=1"
+          set "NODE_TLS_REJECT_UNAUTHORIZED="
           pushd "%ROOT%\app" >nul
-          "%ROOT%\runtime\bun.exe" "%ROOT%\app\index.js" %*
+          "%ROOT%\runtime\bun.exe" --use-system-ca "%ROOT%\app\index.js" %*
           set "OPENCODE_EXIT=%ERRORLEVEL%"
           popd >nul
           exit /b %OPENCODE_EXIT%
@@ -257,6 +262,61 @@ jobs:
           Write-Host "Seed carries no gateway; self-update is disabled."
           # The refused upgrade leaves LASTEXITCODE non-zero, which the runner would report as the step's result.
           exit 0
+
+      - name: Smoke test system certificate store
+        shell: pwsh
+        run: |
+          # Reproduces a corporate TLS setup: a gateway whose certificate chains to a root CA that only
+          # the Windows certificate store trusts. The packaged runtime must reach it the way the shim runs it.
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:LOCALAPPDATA "OpenCode Private"
+          $bun = Join-Path $root "runtime\bun.exe"
+          $shim = Get-Content (Join-Path $root "bin\opencode-private.cmd") -Raw
+          if ($shim -notmatch '"%ROOT%\\runtime\\bun\.exe" --use-system-ca ') { throw "The shim does not start Bun with --use-system-ca:`n$shim" }
+          if ($shim -notmatch 'set "NODE_TLS_REJECT_UNAUTHORIZED="') { throw "The shim does not clear NODE_TLS_REJECT_UNAUTHORIZED." }
+
+          $work = Join-Path $env:RUNNER_TEMP "tls-smoke"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+          if (!$openssl) { $openssl = "C:\Program Files\Git\usr\bin\openssl.exe" }
+          # Git's openssl is an MSYS program; keep it from rewriting arguments that look like paths.
+          $env:MSYS2_ARG_CONV_EXCL = "*"
+          "[req]`ndistinguished_name=dn`nprompt=no`n[dn]`nCN=OpenCode Smoke Root CA`n" | Set-Content "$work\ca.cnf" -Encoding ascii
+          "[req]`ndistinguished_name=dn`nprompt=no`n[dn]`nCN=localhost`n" | Set-Content "$work\srv.cnf" -Encoding ascii
+          "subjectAltName=DNS:localhost,IP:127.0.0.1`n" | Set-Content "$work\ext.cnf" -Encoding ascii
+          & $openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work\ca.key" -out "$work\ca.crt" -days 2 -config "$work\ca.cnf" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          if ($LASTEXITCODE) { throw "openssl could not create the CA" }
+          & $openssl req -newkey rsa:2048 -nodes -keyout "$work\srv.key" -out "$work\srv.csr" -config "$work\srv.cnf"
+          if ($LASTEXITCODE) { throw "openssl could not create the server key" }
+          & $openssl x509 -req -in "$work\srv.csr" -CA "$work\ca.crt" -CAkey "$work\ca.key" -CAcreateserial -out "$work\srv.crt" -days 2 -extfile "$work\ext.cnf"
+          if ($LASTEXITCODE) { throw "openssl could not sign the server certificate" }
+
+          @'
+          const dir = process.env.TLS_SMOKE_DIR
+          Bun.serve({ port: 8443, tls: { cert: Bun.file(`${dir}/srv.crt`), key: Bun.file(`${dir}/srv.key`) }, fetch: () => new Response("ok") })
+          '@ | Set-Content "$work\server.ts" -Encoding ascii
+          @'
+          console.log(await fetch("https://localhost:8443/").then((r) => r.text(), (e) => `ERROR ${e.code ?? e.message}`))
+          '@ | Set-Content "$work\client.ts" -Encoding ascii
+
+          $env:TLS_SMOKE_DIR = $work
+          Remove-Item Env:NODE_EXTRA_CA_CERTS, Env:NODE_TLS_REJECT_UNAUTHORIZED, Env:NODE_USE_SYSTEM_CA -ErrorAction SilentlyContinue
+          $server = Start-Process $bun -ArgumentList "$work\server.ts" -PassThru -NoNewWindow
+          $ca = Import-Certificate -FilePath "$work\ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
+          try {
+            Start-Sleep -Seconds 3
+            $bundled = (& $bun "$work\client.ts" | Out-String).Trim()
+            Write-Host "Bundled CA list: $bundled"
+            if ($bundled -eq "ok") { Write-Warning "Bun trusted the test CA without --use-system-ca, so the check below proves less." }
+            $system = (& $bun --use-system-ca "$work\client.ts" | Out-String).Trim()
+            Write-Host "--use-system-ca: $system"
+            if ($system -ne "ok") { throw "Bun with --use-system-ca did not trust a root CA from the Windows store: $system" }
+            $env:NODE_USE_SYSTEM_CA = "1"
+            Write-Host "NODE_USE_SYSTEM_CA=1 (inherited by child processes): $((& $bun "$work\client.ts" | Out-String).Trim())"
+          } finally {
+            Remove-Item -Path "Cert:\LocalMachine\Root\$($ca.Thumbprint)" -ErrorAction SilentlyContinue
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Smoke test uninstall script
         shell: pwsh

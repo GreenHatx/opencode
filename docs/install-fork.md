@@ -259,6 +259,20 @@ If an older OpenCode path still wins, run the repair script from the extracted a
 powershell -ExecutionPolicy Bypass -File .\repair-windows-private-path.ps1
 ```
 
+### First launch and existing configs
+
+The first interactive launch asks for the gateway URL, API key, model, and context window. If a config that already names the gateway exists (`%USERPROFILE%\.config\opencode.json` or `%USERPROFILE%\.config\opencode\opencode.json[c]`), OpenCode shows its path, gateway, and model, and asks once whether to keep using it or set the gateway up again. The answer is remembered per config file. `opencode-private setup` always reruns setup and edits the config already in effect.
+
+### TLS and corporate certificates
+
+The MSI starts its runtime with the Windows certificate store trusted (`--use-system-ca`), so a gateway or TLS-inspecting proxy whose root CA IT deployed to Windows works without extra settings. TLS verification stays on: the launcher clears `NODE_TLS_REJECT_UNAUTHORIZED` for OpenCode, so remove any earlier workaround:
+
+```powershell
+reg delete HKCU\Environment /v NODE_TLS_REJECT_UNAUTHORIZED /f
+```
+
+If the CA is not in the Windows store, install it there, or point `NODE_EXTRA_CA_CERTS` at a PEM file that contains it.
+
 ## Uninstall the Windows private MSI
 
 Use Windows Settings > Apps for normal removal, or run the release artifact script from PowerShell. List what it would remove first:
