@@ -27,11 +27,14 @@ exports[`opencode CLI help-text snapshots every documented command emits stable 
 manage MCP (Model Context Protocol) servers
 
 Commands:
-  opencode mcp add [name]     add an MCP server
-  opencode mcp list           list MCP servers and their status                        [aliases: ls]
-  opencode mcp auth [name]    authenticate with an OAuth-enabled MCP server
-  opencode mcp logout [name]  remove OAuth credentials for an MCP server
-  opencode mcp debug <name>   debug OAuth connection for an MCP server
+  opencode mcp add [name]      add an MCP server
+  opencode mcp list            list MCP servers and their status                       [aliases: ls]
+  opencode mcp auth [name]     authenticate with an OAuth-enabled MCP server
+  opencode mcp logout [name]   remove OAuth credentials for an MCP server
+  opencode mcp debug <name>    debug OAuth connection for an MCP server
+  opencode mcp on              turn every MCP server on from the next launch
+  opencode mcp off             turn every MCP server off from the next launch
+  opencode mcp only <names..>  turn on only the named MCP servers from the next launch
 
 Options:
   -h, --help        show help                                                              [boolean]

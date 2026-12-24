@@ -516,6 +516,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           await sdk.client.mcp.connect({ name })
         }
       },
+      // All on, all off, or only some; the server remembers it and the next launch connects the same set.
+      async select(selection: { mode: "all" | "selected"; enabled: string[]; disabled: string[] }) {
+        const result = await sdk.client.mcp.select({ mcpSelection: selection })
+        if (result.data) sync.set("mcp", result.data)
+        return result.data
+      },
     }
 
     createEffect(() => {

@@ -109,6 +109,9 @@ import type {
   McpDisconnectResponses,
   McpLocalConfig,
   McpRemoteConfig,
+  McpSelectErrors,
+  McpSelection,
+  McpSelectResponses,
   McpStatusErrors,
   McpStatusResponses,
   MoveSessionDestination,
@@ -2494,6 +2497,43 @@ export class Mcp extends HeyApiClient {
       url: "/mcp/{name}/disconnect",
       ...options,
       ...params,
+    })
+  }
+
+  /**
+   * Select MCP servers
+   *
+   * Save which MCP servers connect (all, none, or only some), across restarts, and connect or disconnect servers to match.
+   */
+  public select<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      mcpSelection?: McpSelection
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "mcpSelection", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<McpSelectResponses, McpSelectErrors, ThrowOnError>({
+      url: "/mcp/selection",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 

@@ -1,3 +1,4 @@
+import fs from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { expect, mock, beforeEach } from "bun:test"
@@ -250,9 +251,13 @@ beforeEach(() => {
   transportCloseCount = 0
 })
 
+// connect() and disconnect() remember their choice in the shared test state directory.
+beforeEach(() => fs.rm(McpSelection.file(), { force: true }))
+
 // Import after mocks
 const { MCP } = await import("../../src/mcp/index")
 const { McpOAuthCallback } = await import("../../src/mcp/oauth-callback")
+const { McpSelection } = await import("../../src/mcp/selection")
 
 const it = testEffect(MCP.defaultLayer)
 
@@ -1213,4 +1218,69 @@ it.instance(
       }),
     ),
   { config: { mcp: {} } },
+)
+
+// ========================================================================
+// Test: the saved selection decides which servers connect
+// ========================================================================
+
+const selectionServers = {
+  config: {
+    mcp: {
+      alpha: { type: "local" as const, command: ["echo", "alpha"] },
+      beta: { type: "local" as const, command: ["echo", "beta"] },
+    },
+  },
+}
+const toolServers = (tools: Record<string, unknown>) =>
+  [...new Set(Object.keys(tools).map((key) => key.split("_")[0]))].sort()
+
+it.instance(
+  "starts only the selected servers, so the others add no tools",
+  () =>
+    Effect.gen(function* () {
+      yield* Effect.promise(() => McpSelection.write(McpSelection.only(["alpha"])))
+      const mcp = yield* MCP.Service
+
+      const status = yield* mcp.status()
+      expect(status.alpha?.status).toBe("connected")
+      expect(status.beta?.status).toBe("disabled")
+      expect(clientCreateCount).toBe(1)
+      expect(toolServers(yield* mcp.tools())).toEqual(["alpha"])
+    }),
+  selectionServers,
+)
+
+it.instance(
+  "select() turns every server off and back on, and remembers the choice",
+  () =>
+    Effect.gen(function* () {
+      const mcp = yield* MCP.Service
+      expect(toolServers(yield* mcp.tools())).toEqual(["alpha", "beta"])
+
+      const off = yield* mcp.select(McpSelection.NONE)
+      expect([off.alpha?.status, off.beta?.status]).toEqual(["disabled", "disabled"])
+      expect(yield* mcp.tools()).toEqual({})
+      expect(yield* Effect.promise(() => McpSelection.read())).toEqual(McpSelection.NONE)
+
+      const on = yield* mcp.select(McpSelection.ALL)
+      expect([on.alpha?.status, on.beta?.status]).toEqual(["connected", "connected"])
+      expect(toolServers(yield* mcp.tools())).toEqual(["alpha", "beta"])
+    }),
+  selectionServers,
+)
+
+it.instance(
+  "connect() and disconnect() remember a server turned on or off",
+  () =>
+    Effect.gen(function* () {
+      const mcp = yield* MCP.Service
+      yield* mcp.disconnect("beta")
+      expect(yield* Effect.promise(() => McpSelection.read())).toEqual({ mode: "all", enabled: [], disabled: ["beta"] })
+
+      yield* mcp.connect("beta")
+      expect(yield* Effect.promise(() => McpSelection.read())).toEqual({ mode: "all", enabled: ["beta"], disabled: [] })
+      expect((yield* mcp.status()).beta?.status).toBe("connected")
+    }),
+  selectionServers,
 )

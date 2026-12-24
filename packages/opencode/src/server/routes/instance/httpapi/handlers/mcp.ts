@@ -1,4 +1,5 @@
 import { MCP } from "@/mcp"
+import { McpSelection } from "@/mcp/selection"
 import { Effect, Schema } from "effect"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
@@ -98,6 +99,10 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
       return true
     })
 
+    const select = Effect.fn("McpHttpApi.select")(function* (ctx: { payload: McpSelection.Info }) {
+      return yield* mcp.select(ctx.payload)
+    })
+
     return handlers
       .handle("status", status)
       .handle("add", add)
@@ -107,5 +112,6 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
       .handle("authRemove", authRemove)
       .handle("connect", connect)
       .handle("disconnect", disconnect)
+      .handle("select", select)
   }),
 )

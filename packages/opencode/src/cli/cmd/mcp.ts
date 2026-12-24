@@ -10,6 +10,7 @@ import * as prompts from "@clack/prompts"
 import { UI } from "../ui"
 import { MCP } from "../../mcp"
 import { McpAuth } from "../../mcp/auth"
+import { McpSelection } from "../../mcp/selection"
 import { McpOAuthProvider } from "../../mcp/oauth-provider"
 import { Config } from "@/config/config"
 import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
@@ -104,8 +105,46 @@ export const McpCommand = cmd({
       .command(McpAuthCommand)
       .command(McpLogoutCommand)
       .command(McpDebugCommand)
+      .command(McpOnCommand)
+      .command(McpOffCommand)
+      .command(McpOnlyCommand)
       .demandCommand(),
   async handler() {},
+})
+
+// The selection is saved for the next launch: servers that are off contribute no tools to the model's context.
+export const McpOnCommand = cmd({
+  command: "on",
+  describe: "turn every MCP server on from the next launch",
+  async handler() {
+    await McpSelection.write(McpSelection.ALL)
+    prompts.log.success("All MCP servers are on from the next launch.")
+  },
+})
+
+export const McpOffCommand = cmd({
+  command: "off",
+  describe: "turn every MCP server off from the next launch",
+  async handler() {
+    await McpSelection.write(McpSelection.NONE)
+    prompts.log.success("All MCP servers are off from the next launch. Turn some back on with `opencode mcp only`.")
+  },
+})
+
+export const McpOnlyCommand = effectCmd({
+  command: "only <names..>",
+  describe: "turn on only the named MCP servers from the next launch",
+  builder: (yargs) =>
+    yargs.positional("names", { describe: "names of the MCP servers to keep on", type: "string", array: true }),
+  handler: Effect.fn("Cli.mcp.only")(function* (args) {
+    const names = Array.from(args.names ?? [], String)
+    const configured = configuredServers(yield* (yield* Config.Service).get()).map(([name]) => name)
+    const unknown = names.filter((name) => !configured.includes(name))
+    if (unknown.length)
+      prompts.log.warn(`Not configured here: ${unknown.join(", ")}. Configured: ${configured.join(", ") || "none"}.`)
+    yield* Effect.promise(() => McpSelection.write(McpSelection.only(names)))
+    prompts.log.success(`Only ${names.join(", ")} will be on from the next launch.`)
+  }),
 })
 
 export const McpListCommand = effectCmd({

@@ -2416,6 +2416,12 @@ export type McpServerNotFoundError = {
   message: string
 }
 
+export type McpSelection = {
+  mode: "all" | "selected"
+  enabled: Array<string>
+  disabled: Array<string>
+}
+
 export type Project = {
   id: string
   worktree: string
@@ -8484,6 +8490,36 @@ export type McpDisconnectResponses = {
 }
 
 export type McpDisconnectResponse = McpDisconnectResponses[keyof McpDisconnectResponses]
+
+export type McpSelectData = {
+  body?: McpSelection
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/mcp/selection"
+}
+
+export type McpSelectErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type McpSelectError = McpSelectErrors[keyof McpSelectErrors]
+
+export type McpSelectResponses = {
+  /**
+   * MCP server status after applying the selection
+   */
+  200: {
+    [key: string]: McpStatus
+  }
+}
+
+export type McpSelectResponse = McpSelectResponses[keyof McpSelectResponses]
 
 export type ProjectListData = {
   body?: never

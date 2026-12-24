@@ -682,6 +682,35 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         },
       },
       {
+        name: "mcp.on",
+        title: "Turn on all MCPs",
+        category: "Agent",
+        slashName: "mcps-on",
+        run: () => {
+          local.mcp
+            .select({ mode: "all", enabled: [], disabled: [] })
+            .then(() => toast.show({ message: "All MCP servers are on", variant: "info" }))
+            .catch(toast.error)
+        },
+      },
+      {
+        name: "mcp.off",
+        title: "Turn off all MCPs (then pick some with /mcps)",
+        category: "Agent",
+        slashName: "mcps-off",
+        run: () => {
+          local.mcp
+            .select({ mode: "selected", enabled: [], disabled: [] })
+            .then(() =>
+              toast.show({
+                message: "All MCP servers are off. Turn on only the ones you need with /mcps",
+                variant: "info",
+              }),
+            )
+            .catch(toast.error)
+        },
+      },
+      {
         name: "agent.cycle",
         title: "Agent cycle",
         category: "Agent",

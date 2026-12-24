@@ -25,6 +25,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { McpOAuthProvider, OAUTH_CALLBACK_PATH } from "./oauth-provider"
 import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
+import { McpSelection } from "./selection"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { TuiEvent } from "@/server/tui-event"
@@ -165,6 +166,7 @@ export interface Interface {
   readonly add: (name: string, mcp: ConfigMCPV1.Info) => Effect.Effect<{ status: Record<string, Status> | Status }>
   readonly connect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly disconnect: (name: string) => Effect.Effect<void, NotFoundError>
+  readonly select: (selection: McpSelection.Info) => Effect.Effect<Record<string, Status>>
   readonly getPrompt: (
     clientName: string,
     name: string,
@@ -475,6 +477,7 @@ export const layer = Layer.effect(
         const cfg = yield* cfgSvc.get()
         const bridge = yield* EffectBridge.make()
         const config = cfg.mcp ?? {}
+        const selection = yield* Effect.promise(() => McpSelection.read())
         const s: State = {
           config: {},
           status: {},
@@ -491,12 +494,12 @@ export const layer = Layer.effect(
                 return
               }
 
-              if (mcp.enabled === false) {
+              if (!McpSelection.isEnabled(selection, key, mcp)) {
                 s.status[key] = { status: "disabled" }
                 return
               }
 
-              const result = yield* create(key, mcp)
+              const result = yield* create(key, { ...mcp, enabled: true })
               s.status[key] = result.status
               if (result.mcpClient) {
                 s.clients[key] = result.mcpClient
@@ -607,17 +610,48 @@ export const layer = Layer.effect(
       return { status: s.status }
     })
 
+    // Connecting or disconnecting one server is remembered, so the next launch starts the same set.
+    const remember = (name: string, on: boolean) =>
+      Effect.promise(async () => McpSelection.write(McpSelection.toggle(await McpSelection.read(), name, on)))
+
     const connect = Effect.fn("MCP.connect")(function* (name: string) {
       const mcp = yield* requireMcpConfig(name)
+      yield* remember(name, true)
       yield* createAndStore(name, { ...mcp, enabled: true })
     })
 
     const disconnect = Effect.fn("MCP.disconnect")(function* (name: string) {
       yield* requireMcpConfig(name)
+      yield* remember(name, false)
+      yield* stop(name)
+    })
+
+    const stop = Effect.fnUntraced(function* (name: string) {
       const s = yield* InstanceState.get(state)
       yield* closeClient(s, name)
       delete s.clients[name]
       s.status[name] = { status: "disabled" }
+    })
+
+    /** Saves a whole selection (all on, all off, or only some) and connects or disconnects servers to match. */
+    const select = Effect.fn("MCP.select")(function* (selection: McpSelection.Info) {
+      yield* Effect.promise(() => McpSelection.write(selection))
+      const s = yield* InstanceState.get(state)
+      const config = (yield* cfgSvc.get()).mcp ?? {}
+      const servers = [
+        ...Object.entries(config).flatMap(([name, mcp]) => (isMcpConfigured(mcp) ? [[name, mcp] as const] : [])),
+        ...Object.entries(s.config),
+      ]
+      yield* Effect.forEach(
+        servers,
+        ([name, mcp]) => {
+          if (!McpSelection.isEnabled(selection, name, mcp)) return stop(name)
+          if (s.status[name]?.status === "connected") return Effect.void
+          return createAndStore(name, { ...mcp, enabled: true }).pipe(Effect.asVoid)
+        },
+        { concurrency: "unbounded" },
+      )
+      return yield* status()
     })
 
     function requestTimeout(s: State, name: string, configured: McpEntry | undefined, fallback?: number) {
@@ -934,6 +968,7 @@ export const layer = Layer.effect(
       add,
       connect,
       disconnect,
+      select,
       getPrompt,
       readResource,
       startAuth,

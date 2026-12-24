@@ -1,4 +1,5 @@
 import { MCP } from "@/mcp"
+import { McpSelection } from "@/mcp/selection"
 import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
@@ -36,6 +37,7 @@ export const McpPaths = {
   authAuthenticate: "/mcp/:name/auth/authenticate",
   connect: "/mcp/:name/connect",
   disconnect: "/mcp/:name/disconnect",
+  select: "/mcp/selection",
 } as const
 
 export const McpApi = HttpApi.make("mcp")
@@ -134,6 +136,18 @@ export const McpApi = HttpApi.make("mcp")
           OpenApi.annotations({
             identifier: "mcp.disconnect",
             description: "Disconnect an MCP server.",
+          }),
+        ),
+        HttpApiEndpoint.post("select", McpPaths.select, {
+          query: WorkspaceRoutingQuery,
+          payload: McpSelection.Info,
+          success: described(StatusMap, "MCP server status after applying the selection"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "mcp.select",
+            summary: "Select MCP servers",
+            description:
+              "Save which MCP servers connect (all, none, or only some), across restarts, and connect or disconnect servers to match.",
           }),
         ),
       )

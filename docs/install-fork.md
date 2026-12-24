@@ -263,6 +263,20 @@ powershell -ExecutionPolicy Bypass -File .\repair-windows-private-path.ps1
 
 The first interactive launch asks for the gateway URL, API key, model, and context window. If a config that already names the gateway exists (`%USERPROFILE%\.config\opencode.json` or `%USERPROFILE%\.config\opencode\opencode.json[c]`), OpenCode shows its path, gateway, and model, and asks once whether to keep using it or set the gateway up again. The answer is remembered per config file. `opencode-private setup` always reruns setup and edits the config already in effect.
 
+### Choose which MCP servers connect
+
+Every connected MCP server adds its tool definitions to each model request. Turn off the ones a session does not need to keep the context small. The choice is saved and applies to every later launch:
+
+| Where    | Command                                 | Effect                                                                              |
+| -------- | --------------------------------------- | ----------------------------------------------------------------------------------- |
+| TUI      | `/mcps-on`                              | Connect every configured server (servers added later connect too).                  |
+| TUI      | `/mcps-off`                             | Disconnect every server (servers added later stay off).                             |
+| TUI      | `/mcps`, then `space`                   | Turn one server on or off. After `/mcps-off`, this picks only the servers you need. |
+| Terminal | `opencode-private mcp on` / `off`       | Same as `/mcps-on` / `/mcps-off`, for the next launch.                              |
+| Terminal | `opencode-private mcp only github jira` | Only the named servers connect from the next launch.                                |
+
+`opencode-private mcp list` shows which servers are connected. A server with `"enabled": false` in its config stays off under `/mcps-on`; turn it on from `/mcps` to override that.
+
 ### TLS and corporate certificates
 
 The MSI starts its runtime with the Windows certificate store trusted (`--use-system-ca`), so a gateway or TLS-inspecting proxy whose root CA IT deployed to Windows works without extra settings. TLS verification stays on: the launcher clears `NODE_TLS_REJECT_UNAUTHORIZED` for OpenCode, so remove any earlier workaround:
